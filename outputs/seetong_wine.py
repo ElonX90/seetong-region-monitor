@@ -82,9 +82,17 @@ class CaptureProcess:
                             except OSError:
                                 continue
                             if secrets.compare_digest(received, token.encode("ascii")):
+                                status = b""
+                                while not status.endswith(b"\n") and len(status) < 256:
+                                    chunk = client.recv(1)
+                                    if not chunk:
+                                        raise RuntimeError("取流状态连接中断")
+                                    status += chunk
+                                if json.loads(status).get("offline"):
+                                    return False
                                 done = threading.Event()
                                 consumer(SocketPackets(client, done), done)
-                                return
+                                return True
                     if not stop.is_set():
                         raise RuntimeError("等待取流进程连接超时")
                 finally:
@@ -118,9 +126,20 @@ def run_worker():
     request = json.loads(sys.stdin.buffer.readline(16 * 1024))
     probe = load_probe()
 
+    def device_observer(device, channel):
+        states = device.get("devChannelStates")
+        offline = device.get("devIsOnline") in (0, "0")
+        if isinstance(states, str) and len(states) >= channel:
+            offline = offline or states[channel - 1] == "0"
+        if offline:
+            with socket.create_connection(("127.0.0.1", request["port"]), timeout=5) as connection:
+                connection.sendall(request["token"].encode("ascii") + b'{"offline":true}\n')
+            return False
+        return True
+
     def relay(packets, done):
         with socket.create_connection(("127.0.0.1", request["port"]), timeout=5) as connection:
-            connection.sendall(request["token"].encode("ascii"))
+            connection.sendall(request["token"].encode("ascii") + b'{"offline":false}\n')
             try:
                 while not done.is_set():
                     try:
@@ -132,7 +151,7 @@ def run_worker():
                 done.set()
 
     probe.main(["--capture", "--channel", str(request["channel"])],
-               credentials=request["credentials"], consumer=relay)
+               credentials=request["credentials"], consumer=relay, device_observer=device_observer)
 
 
 if __name__ == "__main__":

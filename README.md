@@ -139,6 +139,38 @@ WantedBy=default.target
 
 执行 `systemctl --user daemon-reload` 和 `systemctl --user enable --now seetong-monitor`。要让用户服务在退出 SSH 后继续运行，并在重启后随系统启动，需对服务用户执行 `sudo loginctl enable-linger "$USER"`。
 
+### 阿里云盘事件备份
+
+Linux 可通过第三方开源客户端 [aliyunpan](https://github.com/tickstep/aliyunpan) 上传已结束的人员事件。后台扫描 `recordings/*-event.ts`，将视频封装为 MP4，和关联截图一起按 `/Seetong监控/日期/通道/事件编号` 上传。连续录像和正在录制的 `.part` 文件不进入队列。
+
+将客户端解压到 `/opt/seetong-monitor/tools/aliyunpan/`，确保下面的可执行文件路径存在。用监控服务用户完成网页登录授权。
+
+```sh
+sudo install -d -m 0700 -o seetong-monitor -g seetong-monitor \
+  /var/lib/seetong-monitor/data/cloud-backup \
+  /var/lib/seetong-monitor/data/cloud-backup/account
+sudo -u seetong-monitor env ALIYUNPAN_CONFIG_DIR=/var/lib/seetong-monitor/data/cloud-backup/account \
+  /opt/seetong-monitor/tools/aliyunpan/aliyunpan login
+```
+
+授权完成后安装并启动后台服务。
+
+```sh
+sudo cp deploy/seetong-cloud-backup.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now seetong-cloud-backup
+```
+
+备份服务默认每 30 秒扫描一次，每条事件独立重试，间隔逐步延长至最多 5 分钟。连续三次封装失败的事件标记为需要处理，其他事件继续上传。视频和每张截图分别记录上传、校验状态，重启后补传缺失文件。上传后下载回读，比对文件大小和 SHA-1；这会产生额外下载流量。旧版已上传记录迁移后标记为“已上传”，以区分新版本的“已校验”。
+
+“历史录像”逐条显示网盘状态、文件完成数量、失败原因、下次重试时间和网盘保存位置，支持筛选、立即上传及手动重试。历史列表顶部显示汇总和损失记录。“网盘设置”可调整缓存容量、磁盘安全余量，并在授权失效时发起网页登录授权。授权链接仅由登录后台页面返回，不写入历史记录。用 `journalctl -u seetong-cloud-backup` 查看服务故障。
+
+待上传文件通过硬链接暂存，默认缓存预算为 1 GB，磁盘安全余量为 2 GB。新事件入队会预留原视频、MP4 和回读校验空间。“网盘设置”保存到运行时数据库；`--pending-gb` 可在启动时显式覆盖缓存预算。优先清理已备份文件；有暂存副本的文件可以清理本地入口。未备份且尚未暂存的文件受保护，当事件容量耗尽时新录像可能不完整，会记录原因；磁盘低于安全余量时允许清理最旧未备份文件。损失记录保存在数据库中，界面展示最近 100 条及累计数量。历史索引独立于本地媒体，清理后仍可查询网盘位置。原有截图清理后，列表展示本地已清理占位。
+
+授权失效或网盘已满会暂停整个上传队列，约每 5 分钟重试，人工完成授权后可提前恢复。备份复用已经绑定的 WxPusher 接收设备，对授权、容量、缓存、磁盘、坏文件及持续 5 分钟的传输故障发送提醒。同类故障合并，恢复时发送一次通知。HTTP 发送结果不明确时采用尽力投递，避免连续重复提醒。
+
+网盘副本独立保留，本地容量清理不会触发网盘删除。授权文件位于私有运行时目录，部署时保持该目录独立于 Git 仓库。
+
 ### 手机事件回看
 
 给监控程序的启动命令加上 `--share-base-url https://events.example.com`，将域名替换为手机能访问的 HTTPS 站点。事件服务在 `127.0.0.1:18766` 启动，可用 `--share-port` 修改端口。用 [HTTPS 反向代理](https://caddyserver.com/docs/quick-starts/reverse-proxy) 转发该站点的 `/event/*` 请求到事件服务。例如 Caddy 配置如下。

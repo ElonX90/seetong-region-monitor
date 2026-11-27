@@ -87,7 +87,8 @@ fetch 'https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/o
   "$stage/outputs/seetong-yolox.onnx" '01a3b0f400b30bc1e45230e991b2e499ab42622485a330021947333fbaf03935'
 
 for name in seetong-monitor.py seetong-monitor.html seetong-login-probe.py \
-  seetong_sdk.py seetong-sdk.sha256.json seetong_wine.py seetong_recording.py seetong_alerts.py seetong_event_share.py; do
+  seetong_sdk.py seetong-sdk.sha256.json seetong_wine.py seetong_recording.py seetong_alerts.py seetong_event_share.py \
+  seetong_backup_store.py seetong_cloud_auth.py seetong_cloud_backup.py; do
   install -m 0644 "$project/outputs/$name" "$stage/outputs/$name"
 done
 

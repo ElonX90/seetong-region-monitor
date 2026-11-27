@@ -105,6 +105,10 @@ dialog .toolbar { padding: 0 0 12px; }
 .history-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
 .history-filters { padding-bottom: 12px; align-items: end; }
 .history-filters label { flex: 1 1 120px; }
+.backup-state { color: var(--amber); display: block; }
+.backup-state[data-state="verified"], .backup-state[data-state="uploaded"] { color: var(--mint); }
+.backup-detail { overflow-wrap: anywhere; font-size: .82rem; color: var(--muted); }
+.backup-summary { display: block; padding: 0 0 12px; }
 .history-list { min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .settings-dialog > section + section { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
 .settings-dialog form, .settings-dialog details { margin-top: 10px; }
@@ -176,6 +180,7 @@ dialog .toolbar { padding: 0 0 12px; }
     </section>
     <aside class="panel controls control-panel" aria-label="监控操作">
       <h2>监控操作</h2>
+      <button type="button" id="reconnect">立即重连当前通道</button>
       <form id="login" class="controls">
         <div class="channel-plan" id="channelPlan" aria-label="通道开关">
           <div class="plan-header"><small>通道</small><small>启用</small><small>检测</small><small>录像</small></div>
@@ -236,6 +241,7 @@ dialog .toolbar { padding: 0 0 12px; }
   </section>
   <section id="storageSettings">
     <h3>录像存储</h3>
+    <p id="cloudBackupStatus" role="status">阿里云盘备份未配置</p>
     <form class="storage-form" id="storageForm">
       <div class="storage-limits">
         <label>事件视频及截图上限（GB）<input id="eventLimit" type="number" min="0.01" max="10000" step="0.01" required><small id="eventUsage"></small></label>
@@ -247,6 +253,22 @@ dialog .toolbar { padding: 0 0 12px; }
     </form>
   </section>
 </dialog>
+<dialog id="backupSettings" aria-labelledby="backupSettingsTitle">
+  <div class="toolbar"><h2 id="backupSettingsTitle">网盘备份设置</h2><button id="closeBackupSettings" type="button">关闭</button></div>
+  <form id="backupSettingsForm" class="controls">
+    <label>待上传缓存上限（GB）<input id="backupCacheGB" type="number" min="0.01" max="10000" step="0.01" required></label>
+    <label>磁盘安全余量（GB）<input id="backupFreeGB" type="number" min="0.01" max="10000" step="0.01" required></label>
+    <small>优先清理已备份文件。待上传文件受保护；容量耗尽时新录像可能不完整。磁盘低于安全余量时允许清理最旧未备份文件，并记录损失。</small>
+    <button type="submit">保存设置</button><p id="backupSettingsFeedback" role="status"></p>
+  </form>
+  <div class="controls">
+    <button id="backupLogin" type="button">重新授权阿里云盘</button>
+    <a id="backupAuthLink" target="_blank" rel="noreferrer" hidden>打开阿里云盘授权页</a>
+    <small>授权使用第三方开源客户端 aliyunpan，授权页会展示请求的网盘权限。允许接入并扫码完成后，再点击下方确认。</small>
+    <button id="backupConfirmLogin" type="button" hidden>已完成授权</button>
+    <small id="backupAuthStatus" role="status"></small>
+  </div>
+</dialog>
 <dialog id="viewer" aria-label="区域事件截图"><button id="closeShot" type="button">关闭</button><div id="shotContent"></div></dialog>
 <dialog id="historyViewer" class="history-dialog" aria-labelledby="historyTitle">
   <div class="toolbar"><h2 id="historyTitle">历史录像</h2><button id="closeHistory" type="button">关闭</button></div>
@@ -254,8 +276,12 @@ dialog .toolbar { padding: 0 0 12px; }
     <label>录像类型<select id="historyType"><option value="">全部类型</option><option value="continuous">连续录像</option><option value="event">事件录像</option></select></label>
     <label>日期<input id="historyDate" type="date"></label>
     <label>通道<select id="historyChannel"><option value="">所有通道</option><option value="1">第 1 路</option><option value="2">第 2 路</option><option value="3">第 3 路</option></select></label>
+    <label>网盘状态<select id="historyBackup"><option value="">全部状态</option><option value="waiting">等待上传</option><option value="uploading">准备／上传／校验中</option><option value="done">已备份</option><option value="retry">等待重试</option><option value="error">需要处理</option><option value="lost">未备份损失</option></select></label>
     <button id="refreshHistory" type="button">刷新列表</button>
+    <button id="openBackupSettings" type="button">网盘设置</button>
   </div>
+  <small id="historyBackupSummary" class="backup-summary" role="status"></small>
+  <details id="backupLosses"><summary>未备份清理／录像不完整记录</summary><ul id="backupLossList"></ul></details>
   <ul class="event-list history-list" id="historyList" aria-live="polite"></ul>
 </dialog>
 <dialog id="eventViewer" aria-labelledby="clipTitle"><div class="toolbar"><div><h2 id="clipTitle">录像回看</h2><small id="clipDuration" role="status"></small></div><button id="closeEvent">关闭</button></div><video id="eventPlayer" controls playsinline></video><p class="error" id="eventError" role="alert"></p></dialog>
@@ -604,6 +630,7 @@ byId('openSettings').onclick = () => byId('settingsViewer').showModal();
 byId('closeSettings').onclick = () => byId('settingsViewer').close();
 byId('applyConnection').onclick = () => byId('login').requestSubmit();
 byId('forget').onclick = () => action(() => request('/api/forget',{}), 'connectionError');
+byId('reconnect').onclick = () => action(() => request('/api/reconnect', {channel:state.channel}), 'error');
 const modelButtons = {nano: byId('modelNano'), original: byId('modelOriginal')};
 const modelScope = byId('modelScope');
 let savingModel = false;
@@ -790,6 +817,9 @@ function recordingRow(recording, endpoint) {
   const date = new Date(time).toLocaleString('zh-CN', {hour12:false});
   detail.textContent = `${type === 'event' ? '触发于' : '保存于'} ${date}` + (size ? ` · ${(size / 1e6).toFixed(2)} MB` : '');
   label.append(heading, detail);
+  if (type === 'continuous') {
+    const local = document.createElement('small'); local.textContent = '仅本地保存'; label.append(local);
+  }
   play.textContent = '回看'; download.textContent = '下载';
   download.href = `/api/${endpoint}/download/${name}?session=${session}`;
   play.onclick = () => playRecording(recording, endpoint);
@@ -807,6 +837,7 @@ function openShot(shot) {
 function eventCard(entry) {
   const card = document.createElement('li'), body = document.createElement('div');
   card.className = 'event-card'; body.className = 'event-body';
+  card.dataset.eventKey = entry.backup?.name || entry.name || `${entry.channel}-${entry.time}`;
   const shots = entry.shots || [];
   const first = shots[0];
   if (first) {
@@ -816,12 +847,16 @@ function eventCard(entry) {
     preview.append(image); card.append(preview);
   } else {
     const empty = document.createElement('small');
-    empty.className = 'event-thumb-empty'; empty.textContent = '暂无截图'; card.append(empty);
+    empty.className = 'event-thumb-empty'; empty.textContent = entry.local_deleted ? '本地已清理' : '暂无截图'; card.append(empty);
   }
   const name = document.createElement('strong'), time = document.createElement('small');
   name.textContent = `第 ${entry.channel} 路 · 区域内检测到人员`;
   time.textContent = new Date(entry.time).toLocaleString('zh-CN', {hour12:false});
   body.append(name, time);
+  if (entry.archived_shots) {
+    const archived = document.createElement('small'); archived.textContent = `事件原有 ${entry.archived_shots} 张截图，请到网盘目录查看`; body.append(archived);
+  }
+  showBackup(entry, body);
   if (shots.length) {
     const details = document.createElement('details'), summary = document.createElement('summary');
     summary.textContent = `${shots.length} 张事件截图`;
@@ -849,10 +884,60 @@ function eventCard(entry) {
   card.append(body);
   return card;
 }
+const backupLabels = {recording:'录像结束后备份',waiting:'等待上传',preparing:'正在准备 MP4',uploading:'上传中',verifying:'回读校验中',uploaded:'已上传 · 尚未回读校验',verified:'已备份 · 内容校验通过',retry:'等待重试',error:'需要处理',lost:'未备份文件已清理'};
+function backupGroup(status) {
+  if (['preparing','uploading','verifying'].includes(status)) return 'uploading';
+  return ['uploaded','verified'].includes(status) ? 'done' : status;
+}
+function showBackup(entry, body) {
+  const backup = entry.backup;
+  if (!backup) return;
+  const status = document.createElement('small');
+  status.className = 'backup-state'; status.dataset.state = backup.state;
+  status.textContent = `阿里云盘 · ${backupLabels[backup.state] || backup.state}`;
+  if (entry.local_deleted) status.textContent += ' · 本地已清理';
+  if (entry.backup_losses?.length) status.textContent += ' · 存在不完整或清理记录';
+  const files = backup.files || [];
+  if (files.length) status.textContent += ` · 已上传 ${files.filter(file=>file.state!=='waiting').length}/${files.length} · 已校验 ${files.filter(file=>file.state==='verified').length}/${files.length}`;
+  body.append(status);
+  if (backup.error) {
+    const error = document.createElement('small'); error.textContent = backup.error; body.append(error);
+  }
+  if (backup.next_retry && backup.state === 'retry') {
+    const retry = document.createElement('small');
+    retry.textContent = `下次重试 ${new Date(backup.next_retry*1000).toLocaleTimeString('zh-CN',{hour12:false})}`;
+    body.append(retry);
+  }
+  if (backup.remote) {
+    const details = document.createElement('details'), summary = document.createElement('summary'), path = document.createElement('p');
+    summary.textContent = backup.completed ? `备份完成于 ${new Date(backup.completed*1000).toLocaleString('zh-CN',{hour12:false})}` : '网盘保存位置';
+    path.className = 'backup-detail'; path.textContent = backup.remote;
+    details.append(summary,path); body.append(details);
+  }
+  if (['waiting','retry','error'].includes(backup.state)) {
+    const retry = document.createElement('button'); retry.type = 'button';
+    retry.textContent = backup.state==='waiting' ? '立即上传' : '手动重试';
+    retry.onclick = async () => {
+      retry.disabled = true;
+      try { await request('/api/cloud/retry',{name:backup.name}); await loadHistory(); }
+      catch(error) { retry.textContent = error.message; }
+      finally { retry.disabled = false; }
+    };
+    body.append(retry);
+  }
+}
 function showHistory() {
   const type = byId('historyType').value, day = byId('historyDate').value, channel = byId('historyChannel').value;
   const list = byId('historyList');
+  const expanded = new Set();
+  for (const card of list.querySelectorAll('[data-event-key]')) {
+    [...card.querySelectorAll('details')].forEach((details,index)=>{
+      if(details.open) expanded.add(`${card.dataset.eventKey}:${index}`);
+    });
+  }
   const entries = historyEntries.filter(entry => {
+    const cloud = byId('historyBackup').value;
+    if (cloud && backupGroup(entry.backup?.state) !== cloud) return false;
     if (type && entry.type !== type) return false;
     if (channel && String(entry.channel) !== channel) return false;
     if (!day) return true;
@@ -862,12 +947,34 @@ function showHistory() {
   });
   if (entries.length) list.replaceChildren(...entries.map(entry => entry.type === 'event' ? eventCard(entry) : recordingRow(entry, 'recordings')));
   else showListMessage(list, '暂无符合条件的录像');
+  for (const card of list.querySelectorAll('[data-event-key]')) {
+    [...card.querySelectorAll('details')].forEach((details,index)=>{
+      details.open = expanded.has(`${card.dataset.eventKey}:${index}`);
+    });
+  }
 }
 async function loadHistory() {
   const refresh = byId('refreshHistory');
+  if (refresh.disabled) return;
   refresh.disabled = true;
   try {
     historyEntries = await (await request('/api/recordings')).json();
+    const cloud = await (await request('/api/cloud/status')).json();
+    showBackupAuth(cloud.auth);
+    const jobs = cloud.jobs || [];
+    const completed = jobs.filter(job=>backupGroup(job.state)==='done').length;
+    const errors = jobs.filter(job=>['error','lost'].includes(job.state)).length;
+    const paused = cloud.paused?.message;
+    byId('historyBackupSummary').textContent = cloud.settings
+      ? `阿里云盘 · ${paused || cloud.runtime?.message || '等待后台处理'} · 已备份 ${completed} 条 · 待处理 ${jobs.length-completed-errors} 条 · 异常 ${errors} 条 · 损失记录 ${cloud.loss_count || 0}`
+      : '阿里云盘备份未配置';
+    byId('openBackupSettings').disabled = !cloud.settings;
+    byId('backupLosses').hidden = !cloud.loss_count;
+    byId('backupLossList').replaceChildren(...(cloud.losses || []).map(loss=>{
+      const item = document.createElement('li');
+      item.textContent = `${new Date(loss.time*1000).toLocaleString('zh-CN',{hour12:false})} · ${loss.name} · ${loss.reason}`;
+      return item;
+    }));
     showHistory();
   } catch (error) {
     showListMessage(byId('historyList'), '无法读取录像列表，请刷新重试');
@@ -877,6 +984,7 @@ function openHistory(type) {
   byId('historyType').value = type;
   byId('historyDate').value = '';
   byId('historyChannel').value = '';
+  byId('historyBackup').value = '';
   showListMessage(byId('historyList'), '正在读取录像…');
   byId('historyViewer').showModal();
   loadHistory();
@@ -888,6 +996,42 @@ byId('refreshHistory').onclick = loadHistory;
 byId('historyType').onchange = showHistory;
 byId('historyDate').onchange = showHistory;
 byId('historyChannel').onchange = showHistory;
+byId('historyBackup').onchange = showHistory;
+setInterval(()=>{ if(byId('historyViewer').open) loadHistory(); },5000);
+byId('openBackupSettings').onclick = async () => {
+  try {
+    const cloud = await (await request('/api/cloud/status')).json();
+    byId('backupCacheGB').value = cloud.settings.pending_gb;
+    byId('backupFreeGB').value = cloud.settings.min_free_gb;
+    byId('backupSettingsFeedback').textContent = '';
+    byId('backupSettings').showModal();
+  } catch(error) { byId('historyBackupSummary').textContent = error.message; }
+};
+byId('closeBackupSettings').onclick = () => byId('backupSettings').close();
+function showBackupAuth(auth) {
+  if(!auth) return;
+  byId('backupAuthStatus').textContent = auth.message;
+  byId('backupLogin').disabled = auth.active;
+  byId('backupAuthLink').hidden = !auth.url;
+  byId('backupConfirmLogin').hidden = !auth.url;
+  if(auth.url) byId('backupAuthLink').href = auth.url;
+  else byId('backupAuthLink').removeAttribute('href');
+}
+byId('backupLogin').onclick = async () => {
+  try { await request('/api/cloud/login',{}); await loadHistory(); }
+  catch(error) { byId('backupAuthStatus').textContent = error.message; }
+};
+byId('backupConfirmLogin').onclick = async () => {
+  try { await request('/api/cloud/login/confirm',{}); byId('backupAuthStatus').textContent = '正在确认登录结果'; }
+  catch(error) { byId('backupAuthStatus').textContent = error.message; }
+};
+byId('backupSettingsForm').onsubmit = async event => {
+  event.preventDefault();
+  try {
+    await request('/api/cloud/settings',{pending_gb:byId('backupCacheGB').valueAsNumber,min_free_gb:byId('backupFreeGB').valueAsNumber});
+    byId('backupSettingsFeedback').textContent = '设置已保存，后台下一轮处理时生效。';
+  } catch(error) { byId('backupSettingsFeedback').textContent = error.message; }
+};
 async function updateEvents() {
   try {
     const events = await (await request('/api/event-cards')).json();
@@ -907,6 +1051,10 @@ async function updateEvents() {
 async function poll() {
   try {
     const shared = await (await request('/api/state')).json();
+    const cloud = shared.cloud_backup;
+    byId('cloudBackupStatus').textContent = cloud
+      ? `阿里云盘 · ${cloud.message} · 已备份 ${cloud.uploaded} 个事件 · 待上传 ${cloud.pending} 个${Date.now()/1000-cloud.updated > 600 ? ' · 后台状态较久未更新' : ''}`
+      : '阿里云盘备份未配置';
     const channels = shared.channels || [];
     channelPlan = Object.fromEntries(channels.map(item => [item.channel,item.config]));
     const enabled = channels.filter(item => item.config.enabled || item.active);
@@ -915,6 +1063,8 @@ async function poll() {
     }
     const grid = enabled.length > 1 && viewMode !== 'single';
     state = {...shared, ...(channels.find(item => item.channel === focusedChannel) || {})};
+    byId('reconnect').disabled = !state.active || !!state.sequence;
+    byId('reconnect').textContent = `立即重连第 ${state.channel} 路`;
     if (!savingPolygon && areaMode && (state.channel !== polygonChannel || !state.active)) setAreaMode(null);
     showAlertState();
     showStorage();

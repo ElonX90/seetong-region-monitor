@@ -442,7 +442,7 @@ def verify_decode(payload):
     print("FFmpeg could not decode a frame from the captured packets")
 
 
-def main(argv=None, *, credentials=None, consumer=None):
+def main(argv=None, *, credentials=None, consumer=None, device_observer=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--capture", action="store_true")
@@ -534,6 +534,8 @@ def main(argv=None, *, credentials=None, consumer=None):
         print("Signal probe skipped: expected exactly one device")
         return
     device = records[0]
+    if device_observer and device_observer(device, args.channel) is False:
+        return
     dev_id = device.get("devId")
     if not isinstance(dev_id, (str, int)) or not dev_id:
         print("Signal probe skipped: no device ID")

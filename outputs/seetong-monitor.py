@@ -265,6 +265,7 @@ class Monitor:
         self.lock = shared.lock if shared else threading.RLock()
         self.playback = shared.playback if shared else PlaybackCache(timeout=300)
         self.stop = threading.Event()
+        self.retry = threading.Event()
         self.worker = None
         self.capture = wine_capture if wine_capture is not None else native_capture()
         self.channel = 1
@@ -499,6 +500,7 @@ class Monitor:
             self.frame, self.count, self.detect = None, None, detect
             self.recording = record
             self.stop.clear()
+            self.retry.clear()
 
             def run():
                 remember_pending = remember
@@ -534,8 +536,10 @@ class Monitor:
         while not self.stop.is_set():
             sequence = self.sequence
             try:
-                self.capture.run(channel, credentials, consume, self.stop)
-                reason = "视频连接结束"
+                online = self.capture.run(channel, credentials, consume, self.stop)
+                reason = "通道离线，暂停取流，等待上线" if online is False else "视频连接结束"
+                if online is False:
+                    delay = 60
             except (OSError, RuntimeError) as error:
                 reason = str(error) if isinstance(error, RuntimeError) else "取流或录像发生系统错误"
             if self.stop.is_set():
@@ -547,9 +551,13 @@ class Monitor:
                 self.count = None
                 self.message = f"{reason}，{delay} 秒后重连"
             print(f"{datetime.now():%Y-%m-%d %H:%M:%S} 第 {channel} 路：{self.message}", flush=True)
-            if self.stop.wait(delay):
-                break
-            delay = min(delay * 2, 60)
+            deadline = time.monotonic() + delay
+            while not self.stop.is_set() and time.monotonic() < deadline:
+                if self.retry.wait(.25):
+                    self.retry.clear()
+                    delay = 5
+                    break
+            delay = min(delay * 2, 300)
 
 
 class InferenceQueue:
@@ -706,6 +714,13 @@ def channel_state(monitor):
                 detector_model=monitor.model_key, active_detector_model=monitor.active_model_key)
 
 
+def backup_store():
+    from seetong_backup_store import BackupStore
+    if (DATA / 'cloud-backup/uploads.sqlite').exists():
+        return BackupStore(DATA)
+    return None
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
@@ -768,6 +783,11 @@ class Handler(BaseHTTPRequestHandler):
         if route == "/api/events":
             return self.reply([path.name for path in sorted(RECORDINGS.glob("*-event.ts"), reverse=True)
                                if EVENT_NAME.fullmatch(path.name) and not path.is_symlink()])
+        if route == '/api/cloud/status':
+            store = backup_store()
+            state = store.snapshot() if store else {}
+            state['auth'] = self.server.cloud_login.status()
+            return self.reply(state)
         if route == "/api/recordings":
             return self.reply(self.recording_history())
         if route == "/api/event-cards":
@@ -781,7 +801,12 @@ class Handler(BaseHTTPRequestHandler):
         with monitor.lock:
             if route == "/api/state":
                 storage = monitor.storage.status()
+                try:
+                    cloud_backup = json.loads((DATA / "cloud-backup/status.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    cloud_backup = None
                 return self.reply(dict(
+                    cloud_backup=cloud_backup,
                     **channel_state(monitor), saved=VAULT.exists(), recorded_bytes=sum(item["used"] for item in storage.values()),
                     storage=storage,
                     alerts=monitor.alerts.status(),
@@ -849,6 +874,34 @@ class Handler(BaseHTTPRequestHandler):
                 if event_id:
                     events[channel, event_id] = entry
             entry["shots"].append({"name": path.name, "time": at, "previous": int(previous), "count": int(count)})
+        store = backup_store()
+        if store:
+            snapshot = store.snapshot()
+            jobs = {job['name']: job for job in snapshot['jobs']}
+            present = set()
+            for entry in entries:
+                if entry['type'] != 'event':
+                    continue
+                name = entry['name'][:-3] if entry['name'] else None
+                if not name and entry['shots']:
+                    match = SHOT_NAME.fullmatch(entry['shots'][0]['name'])
+                    if match and match[5]:
+                        name = f'{match[5]}-ch{entry["channel"]}-event'
+                if name:
+                    present.add(name)
+                    entry['backup'] = jobs.get(name, dict(name=name, state='waiting' if entry['name'] else 'recording', files=[]))
+            for name, job in jobs.items():
+                if name in present:
+                    continue
+                timestamp, channel, _ = name.split('-')
+                entries.append(dict(name=None, type='event', channel=int(channel[2:]),
+                                    size=job['metadata'].get('size', 0), time=int(timestamp)//1_000_000,
+                                    shots=[], local_deleted=True, backup=job,
+                                    archived_shots=len(job['metadata'].get('shots', []))))
+            for entry in entries:
+                name = (entry.get('backup') or {}).get('name', '')
+                if name:
+                    entry['backup_losses'] = [loss for loss in snapshot['losses'] if name.split('-')[0] in loss['name']]
         return sorted(entries, key=lambda entry: entry["time"], reverse=True)
 
     def recording_path(self, route):
@@ -937,8 +990,28 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError("请输入 0.01 到 10000 GB 的容量上限")
                         limits[kind] = round(amount * 1_000_000_000)
                     monitor.storage.set_limits(limits, lambda value: atomic_write(STORAGE_SETTINGS, json.dumps(value).encode("utf-8")))
+                elif route in ('/api/cloud/login', '/api/cloud/login/confirm'):
+                    if route.endswith('/confirm'):
+                        self.server.cloud_login.confirm()
+                    else:
+                        self.server.cloud_login.start()
+                elif route in ('/api/cloud/retry', '/api/cloud/settings'):
+                    store = backup_store()
+                    if store is None:
+                        raise ValueError('网盘备份尚未配置')
+                    if route.endswith('/retry'):
+                        name = data.get('name')
+                        if isinstance(name, str) and EVENT_NAME.fullmatch(name + '.ts') and (RECORDINGS / (name + '.ts')).is_file():
+                            store.register(name)
+                        store.retry(data.get('name'))
+                    else:
+                        store.configure(data)
                 elif route == "/api/channels" and manager:
                     manager.apply(data.get("channels"), data)
+                elif route == "/api/reconnect":
+                    if not monitor.worker or not monitor.worker.is_alive():
+                        raise ValueError("请先启用该通道")
+                    monitor.retry.set()
                 elif route == "/api/start":
                     username, password = data.get("username"), data.get("password")
                     if not username and not password and VAULT.exists():
@@ -1087,6 +1160,8 @@ def main():
         server.token = secrets.token_hex(32)
         server.channels = channels
         server.monitor = channels.primary
+        from seetong_cloud_auth import CloudLogin
+        server.cloud_login = CloudLogin(DATA)
         url = "http://" + server.host
         print(url, flush=True)
         if not args.no_browser and os.name == "nt":

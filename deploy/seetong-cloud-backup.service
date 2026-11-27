@@ -1,0 +1,22 @@
+[Unit]
+Description=Seetong event backup to Aliyun Drive
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=seetong-monitor
+Group=seetong-monitor
+WorkingDirectory=/opt/seetong-monitor
+Environment=HOME=/var/lib/seetong-monitor
+Environment=TZ=Asia/Shanghai
+UMask=0077
+ExecStart=/opt/seetong-monitor/venv/bin/python -B -u /opt/seetong-monitor/outputs/seetong_cloud_backup.py --data-dir /var/lib/seetong-monitor/data --aliyunpan /opt/seetong-monitor/tools/aliyunpan/aliyunpan
+Restart=on-failure
+RestartSec=30
+Nice=10
+CPUQuota=30%
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

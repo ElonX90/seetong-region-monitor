@@ -11,6 +11,9 @@ from bisect import insort
 from collections import deque
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+from seetong_backup_store import BackupStore
 
 LIMIT = 10_000_000_000
 DEFAULT_LIMITS = {"event": 2_000_000_000, "continuous": 8_000_000_000}
@@ -63,22 +66,34 @@ def playback_command(ffmpeg, path, *, copy_video=False, destination=None):
 
 
 class Quota:
-    def __init__(self, limit):
+    def __init__(self, limit, backup=None):
         self.limit = limit
         self.size = 0
         self.closed = []
+        self.backup = backup
 
     def remember(self, path, size, timestamp):
         insort(self.closed, (timestamp, path, size))
 
     def make_room(self, incoming):
         while self.closed and self.size + incoming > self.limit:
-            _, path, size = self.closed[0]
+            index = 0
+            priority = 0
+            if self.backup:
+                index = min(range(len(self.closed)), key=lambda item: (
+                    self.backup.deletion_priority(self.closed[item][1]), self.closed[item][0]))
+                priority = self.backup.deletion_priority(self.closed[index][1])
+                minimum = self.backup.settings()['min_free_gb'] * 1_000_000_000
+                if priority == 2 and shutil.disk_usage(self.backup.data).free >= minimum:
+                    return False
+            _, path, size = self.closed[index]
             try:
                 path.unlink(missing_ok=True)
             except PermissionError:
                 return False
-            self.closed.pop(0)
+            if self.backup:
+                self.backup.deleted(path, lost=priority == 2)
+            self.closed.pop(index)
             self.size -= size
         return self.size + incoming <= self.limit
 
@@ -88,7 +103,10 @@ class RecordingStorage:
         self.folder = folder
         self.shots = shots
         self.lock = threading.RLock()
-        self.quotas = {kind: Quota(limit) for kind, limit in limits.items()}
+        self.backup = (BackupStore(folder.parent)
+                       if (folder.parent / 'cloud-backup/uploads.sqlite').exists() else None)
+        self.quotas = {kind: Quota(limit, self.backup if kind == 'event' else None)
+                       for kind, limit in limits.items()}
         for path in folder.glob("*.part"):
             name = path.with_suffix(".ts").name
             if (NAME.fullmatch(name) or EVENT_NAME.fullmatch(name)) and not path.is_symlink() and path.is_file():
@@ -133,6 +151,8 @@ class RecordingStorage:
         with self.lock:
             quota = self.quotas[kind]
             if len(data) > quota.limit or file.tell() + len(data) > quota.limit or not quota.make_room(len(data)):
+                if kind == 'event' and self.backup:
+                    self.backup.loss(Path(file.name).name, '事件容量已满，保护待上传文件，本次录像可能不完整')
                 return False
             count = file.write(data)
             quota.size += count
