@@ -8,10 +8,25 @@ import shutil
 import subprocess
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from seetong_backup_store import BackupStore, FINISHED, JOB_NAME
+from seetong_recording import SHOT_NAME
+
+
+BEIJING = timezone(timedelta(hours=8))
+
+
+def remote_filename(path, event_time, channel):
+    if path.suffix == ".mp4":
+        return f"{event_time}_{channel}.mp4"
+    match = SHOT_NAME.fullmatch(path.name)
+    if match:
+        date, clock, microseconds = match[1].split("-")
+        shot_time = f"{date[:4]}-{date[4:6]}-{date[6:]}_{clock[:2]}-{clock[2:4]}-{clock[4:]}"
+        return f"{shot_time}_{channel}_{microseconds}.jpg"
+    return path.name
 
 
 class BackupError(Exception):
@@ -186,10 +201,13 @@ class CloudBackup:
             self.remove_staged(folder)
             return
         mp4 = self.prepare(folder)
-        timestamp,channel,_ = name.split('-')
-        date = datetime.fromtimestamp(int(timestamp)/1e9).strftime('%Y-%m-%d')
-        remote = job['remote'] or f'{self.remote}/{date}/{channel}/{timestamp}'
-        self.store.update(name,remote=remote)
+        timestamp, channel, _ = name.split("-")
+        occurred = datetime.fromtimestamp(int(timestamp) // 1_000_000_000, BEIJING)
+        date = occurred.strftime("%Y-%m-%d")
+        event_time = occurred.strftime("%Y-%m-%d_%H-%M-%S")
+        directory = f"{self.remote}/{date}/{channel}/{event_time}"
+        remote = job["remote"] or self.store.reserve_remote(name, directory, f"{directory}_{timestamp[-9:]}")
+        legacy_name = remote.rsplit("/", 1)[-1] == timestamp
         expected_shots = job['metadata']
         expected_shots = json.loads(expected_shots).get('shots', [])
         missing_shots = [name for name in expected_shots if not (folder/name).is_file()]
@@ -201,18 +219,23 @@ class CloudBackup:
             if item['state']=='verified':
                 continue
             path = folder/item['name']
+            upload_name = path.name if legacy_name else remote_filename(path, event_time, channel)
             if item['state']=='waiting':
                 self.store.update(name,state='uploading')
                 self.status('正在上传事件文件',current=name)
-                self.command(['upload','-ow','-p','1','--np','--retry','2','--timeout','60',str(path),remote],timeout=1800)
-                if path.name not in self.command(['ls',remote]):
+                with tempfile.TemporaryDirectory(prefix="upload-", dir=self.folder) as temporary:
+                    upload_path = Path(temporary) / upload_name
+                    os.link(path, upload_path)
+                    self.command(['upload','-ow','-p','1','--np','--retry','2','--timeout','60',
+                                  str(upload_path),remote],timeout=1800)
+                if upload_name not in self.command(['ls',remote]):
                     raise BackupError('network','未确认网盘文件存在，将重试')
                 self.store.file_state(name,path.name,'uploaded')
             self.store.update(name,state='verifying')
             self.status('正在回读校验网盘文件',current=name)
             with tempfile.TemporaryDirectory(prefix='verify-',dir=self.folder) as temporary:
-                self.command(['download','--saveto',temporary,'--np','--retry','1',remote+'/'+path.name],timeout=1800)
-                downloaded = list(Path(temporary).rglob(path.name))
+                self.command(['download','--saveto',temporary,'--np','--retry','1',remote+'/'+upload_name],timeout=1800)
+                downloaded = list(Path(temporary).rglob(upload_name))
                 if len(downloaded)!=1:
                     raise BackupError('network','网盘回读未完成，将重试')
                 if downloaded[0].stat().st_size!=item['size'] or digest(downloaded[0])!=item['sha1']:

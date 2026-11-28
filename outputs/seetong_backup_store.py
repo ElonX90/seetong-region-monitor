@@ -97,6 +97,18 @@ class BackupStore:
         with self.connect() as db:
             return [dict(row) for row in db.execute('SELECT * FROM files WHERE job=? ORDER BY name', (name,))]
 
+    def reserve_remote(self, name, folder, collision_folder):
+        """Pin each event to its first upload directory across retries."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("SELECT remote FROM jobs WHERE name=?", (name,)).fetchone()[0]
+            if current:
+                return current
+            if db.execute("SELECT 1 FROM jobs WHERE remote=? AND name!=?", (folder, name)).fetchone():
+                folder = collision_folder
+            db.execute("UPDATE jobs SET remote=?, updated=? WHERE name=?", (folder, time.time(), name))
+            return folder
+
     def file(self, job, name, size, sha1):
         with self.connect() as db:
             db.execute('INSERT OR IGNORE INTO files(job,name,size,sha1) VALUES (?,?,?,?)', (job,name,size,sha1))

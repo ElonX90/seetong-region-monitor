@@ -90,7 +90,10 @@ canvas[data-editing="true"] { touch-action: none; cursor: crosshair; }
 .shot img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .event-thumb-empty { display: grid; place-items: center; }
 .event-body { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 4px 14px; flex: 1; min-width: 0; }
-.event-body .actions { grid-column: 2; grid-row: 1 / span 2; justify-content: flex-end; }
+.event-body > * { grid-column: 1 / -1; min-width: 0; }
+.event-body > .event-heading { grid-column: 1; }
+.event-body > .event-playback { grid-column: 2; grid-row: 1 / span 2; justify-content: flex-end; }
+.event-body > small { overflow-wrap: anywhere; }
 .event-body strong { font-size: .92rem; }
 .event-body details { grid-column: 1 / -1; }
 .event-timeline { display: grid; gap: 4px; padding: 4px 0 0; list-style: none; }
@@ -102,6 +105,10 @@ dialog img { display: block; max-width: 100%; margin-top: 12px; }
 dialog video { display: block; width: min(84vw,880px); max-height: 68dvh; margin-top: 8px; background: #080c11; }
 dialog .toolbar { padding: 0 0 12px; }
 .history-dialog, .settings-dialog { width: min(94vw,740px); }
+.people-track { border-top: 1px solid var(--line); padding: 12px 0; }
+.people-frames { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.people-frames button { display: grid; justify-items: center; gap: 6px; padding: 6px; }
+.people-frames img { width: clamp(62px, 17vw, 110px); height: 110px; object-fit: contain; margin: 0; background: var(--field); }
 .history-dialog[open] { display: flex; flex-direction: column; overflow: hidden; }
 .history-filters { padding-bottom: 12px; align-items: end; }
 .history-filters label { flex: 1 1 120px; }
@@ -139,8 +146,8 @@ dialog .toolbar { padding: 0 0 12px; }
   .statuscell:nth-child(n+3) { border-top: 1px solid var(--line); }
   button { min-height: 44px; }
   .shot, .event-thumb-empty { width: 82px; }
-  .event-body { grid-template-columns: 1fr; }
-  .event-body .actions { grid-column: 1; grid-row: auto; justify-content: flex-start; }
+  .event-body { grid-template-columns: minmax(0, 1fr); }
+  .event-body > .event-playback { grid-column: 1; grid-row: auto; justify-content: flex-start; }
   .storage-limits { grid-template-columns: 1fr; }
 }
 </style>
@@ -278,6 +285,7 @@ dialog .toolbar { padding: 0 0 12px; }
     <label>通道<select id="historyChannel"><option value="">所有通道</option><option value="1">第 1 路</option><option value="2">第 2 路</option><option value="3">第 3 路</option></select></label>
     <label>网盘状态<select id="historyBackup"><option value="">全部状态</option><option value="waiting">等待上传</option><option value="uploading">准备／上传／校验中</option><option value="done">已备份</option><option value="retry">等待重试</option><option value="error">需要处理</option><option value="lost">未备份损失</option></select></label>
     <button id="refreshHistory" type="button">刷新列表</button>
+    <button id="openFamiliar" type="button">疑似小F</button>
     <button id="openBackupSettings" type="button">网盘设置</button>
   </div>
   <small id="historyBackupSummary" class="backup-summary" role="status"></small>
@@ -285,6 +293,21 @@ dialog .toolbar { padding: 0 0 12px; }
   <ul class="event-list history-list" id="historyList" aria-live="polite"></ul>
 </dialog>
 <dialog id="eventViewer" aria-labelledby="clipTitle"><div class="toolbar"><div><h2 id="clipTitle">录像回看</h2><small id="clipDuration" role="status"></small></div><button id="closeEvent">关闭</button></div><video id="eventPlayer" controls playsinline></video><p class="error" id="eventError" role="alert"></p></dialog>
+<dialog id="peopleViewer" class="history-dialog" aria-labelledby="peopleTitle">
+  <div class="toolbar"><h2 id="peopleTitle">录像人物分组</h2><button id="closePeople" type="button">关闭</button></div>
+  <p id="peopleStatus" role="status"></p>
+  <small>编号仅用于本段录像。遮挡、夜视或远处画面可能漏检，也可能将同一人分成多组。</small>
+  <div id="peopleResults"></div>
+</dialog>
+<dialog id="familiarViewer" class="history-dialog" aria-labelledby="familiarTitle">
+  <div class="toolbar"><h2 id="familiarTitle">疑似小F · 核验</h2><button id="closeFamiliar" type="button">关闭</button></div>
+  <div class="actions">
+    <label>核验状态 <select id="familiarFilter"><option value="pending">待核验</option><option value="all">全部候选</option><option value="yes">是小F</option><option value="m">是小M</option><option value="no">不是小F</option><option value="unclear">看不清</option></select></label>
+    <button id="scanFamiliar" type="button">筛查未处理录像</button>
+  </div>
+  <p id="familiarStatus" class="backup-summary" role="status"></p>
+  <div id="familiarList"></div>
+</dialog>
 <template id="localFileNotice">
   <section class="panel local-file-notice">
     <h1>从监控服务打开页面</h1>
@@ -783,7 +806,7 @@ function showClipDuration(seconds) {
 eventPlayer.onloadedmetadata = () => {
   if (Number.isFinite(eventPlayer.duration)) showClipDuration(eventPlayer.duration);
 };
-async function playRecording(recording, endpoint) {
+async function playRecording(recording, endpoint, at = 0) {
   const generation = ++playbackRequest;
   const duration = byId('clipDuration');
   byId('eventError').textContent = '';
@@ -791,6 +814,11 @@ async function playRecording(recording, endpoint) {
   byId('clipTitle').textContent = `第 ${recording.channel} 路 · ${type}`;
   const name = encodeURIComponent(recording.name);
   duration.textContent = '正在读取录像时长…';
+  if (at > 0) {
+    eventPlayer.addEventListener('loadedmetadata', () => {
+      if (generation === playbackRequest) eventPlayer.currentTime = at;
+    }, {once:true});
+  }
   eventPlayer.src = `/api/${endpoint}/play/${name}?session=${session}`;
   byId('eventViewer').showModal();
   eventPlayer.play().catch(() => {});
@@ -850,9 +878,11 @@ function eventCard(entry) {
     empty.className = 'event-thumb-empty'; empty.textContent = entry.local_deleted ? '本地已清理' : '暂无截图'; card.append(empty);
   }
   const name = document.createElement('strong'), time = document.createElement('small');
+  name.className = time.className = 'event-heading';
   name.textContent = `第 ${entry.channel} 路 · 区域内检测到人员`;
   time.textContent = new Date(entry.time).toLocaleString('zh-CN', {hour12:false});
   body.append(name, time);
+  if (entry.name) showFamiliarJudgment(entry, body);
   if (entry.archived_shots) {
     const archived = document.createElement('small'); archived.textContent = `事件原有 ${entry.archived_shots} 张截图，请到网盘目录查看`; body.append(archived);
   }
@@ -874,15 +904,71 @@ function eventCard(entry) {
     body.append(details);
   }
   if (entry.name) {
-    const actions = document.createElement('div'); actions.className = 'actions';
+    const actions = document.createElement('div'); actions.className = 'actions event-playback';
     const play = document.createElement('button'), download = document.createElement('a');
     play.type = 'button'; play.textContent = '回看';
     play.onclick = () => playRecording(entry, 'recordings');
     download.textContent = '下载'; download.href = `/api/recordings/download/${entry.name}?session=${session}`;
-    actions.append(play, download); body.append(actions);
+    const people = document.createElement('button');
+    people.type = 'button';
+    people.textContent = '区分人物';
+    people.onclick = () => openPeople(entry);
+    actions.append(play, download, people); body.append(actions);
   }
   card.append(body);
   return card;
+}
+let peopleGeneration = 0;
+const peopleUrls = [];
+byId('closePeople').onclick = () => byId('peopleViewer').close();
+byId('peopleViewer').onclose = () => {
+  ++peopleGeneration;
+  byId('peopleResults').replaceChildren();
+  for (const url of peopleUrls.splice(0)) URL.revokeObjectURL(url);
+};
+async function openPeople(entry) {
+  const generation = ++peopleGeneration;
+  const dialog = byId('peopleViewer'), status = byId('peopleStatus');
+  const endpoint = '/api/event/people/' + encodeURIComponent(entry.name);
+  status.textContent = '正在分析录像…';
+  dialog.showModal();
+  try {
+    let result = await (await request(endpoint, {})).json();
+    while (result.state === 'running' && generation === peopleGeneration && dialog.open) {
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      if (generation !== peopleGeneration || !dialog.open) return;
+      result = await (await request(endpoint)).json();
+    }
+    if (generation !== peopleGeneration || !dialog.open) return;
+    if (result.state !== 'done') {
+      status.textContent = result.message || (result.state === 'busy'
+        ? '后台正在分析另一段录像，请稍后再试。' : '分析已中断，请重新打开。');
+      return;
+    }
+    status.textContent = (result.people.length ? `检测到 ${result.people.length} 组人物轨迹` : '未找到可稳定跟踪的人物') +
+      (result.partial ? ' · 结果仅覆盖部分画面或轨迹' : '');
+    for (const person of result.people) {
+      const track = document.createElement('section'), title = document.createElement('strong');
+      const summary = document.createElement('small'), frames = document.createElement('div');
+      track.className = 'people-track'; frames.className = 'people-frames';
+      title.textContent = `人物 ${person.number} `;
+      summary.textContent = person.features.join(' · ') || '衣着颜色不明确';
+      for (const moment of person.moments) {
+        const button = document.createElement('button'), img = document.createElement('img');
+        const bytes = Uint8Array.from(atob(moment.jpeg), character => character.charCodeAt(0));
+        const url = URL.createObjectURL(new Blob([bytes], {type:'image/jpeg'}));
+        peopleUrls.push(url);
+        img.src = url; img.alt = `人物 ${person.number} 的关键画面`;
+        button.type = 'button'; button.append(img, `跳到 ${moment.time.toFixed(1)} 秒`);
+        button.onclick = () => { dialog.close(); playRecording(entry, 'recordings', moment.time); };
+        frames.append(button);
+      }
+      track.append(title, summary, frames);
+      byId('peopleResults').append(track);
+    }
+  } catch (error) {
+    if (generation === peopleGeneration && dialog.open) status.textContent = error.message;
+  }
 }
 const backupLabels = {recording:'录像结束后备份',waiting:'等待上传',preparing:'正在准备 MP4',uploading:'上传中',verifying:'回读校验中',uploaded:'已上传 · 尚未回读校验',verified:'已备份 · 内容校验通过',retry:'等待重试',error:'需要处理',lost:'未备份文件已清理'};
 function backupGroup(status) {
@@ -988,6 +1074,7 @@ function openHistory(type) {
   showListMessage(byId('historyList'), '正在读取录像…');
   byId('historyViewer').showModal();
   loadHistory();
+  request('/api/familiar/scan', {}).catch(() => {});
 }
 byId('openHistory').onclick = () => openHistory('');
 byId('openEventHistory').onclick = () => openHistory('event');
@@ -997,6 +1084,161 @@ byId('historyType').onchange = showHistory;
 byId('historyDate').onchange = showHistory;
 byId('historyChannel').onchange = showHistory;
 byId('historyBackup').onchange = showHistory;
+const familiarDialog = byId('familiarViewer');
+const familiarLabels = {pending:'待核验', yes:'是小F', m:'是小M', no:'不是小F', unclear:'看不清'};
+const personPredictions = {f:'小F', m:'小M', unknown:'无法识别'};
+async function refreshPersonFeedback() {
+  if (familiarDialog.open) await loadFamiliar();
+  if (byId('historyViewer').open) await loadHistory();
+}
+function feedbackButtons(item, actions, status) {
+  if (item.anchor) return;
+  const choices = [['yes','小F'],['m','小M'],['no','其他人'],['unclear','看不清']];
+  if (item.feedback !== 'pending') choices.push(['pending','撤回反馈']);
+  for (const [label, name] of choices) {
+    if (label === item.feedback) continue;
+    const button = document.createElement('button');
+    button.type = 'button'; button.textContent = name;
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        await request('/api/familiar/feedback', {name:item.name,label});
+        status.textContent = label === 'pending' ? '反馈已撤回' : '反馈已保存';
+        await refreshPersonFeedback();
+      } catch (error) { status.textContent = error.message; button.disabled = false; }
+    };
+    actions.append(button);
+  }
+}
+function showFamiliarJudgment(entry, body) {
+  const item = entry.familiar;
+  const status = document.createElement('small'), actions = document.createElement('div');
+  actions.className = 'actions';
+  const predicted = personPredictions[item?.prediction];
+  status.textContent = predicted ? '程序判断 · ' + predicted : item?.anchor ? '已标注对照样本' : '人物 · 待分析';
+  if (item?.feedback && item.feedback !== 'pending') status.textContent += ' · 你的反馈 ' + familiarLabels[item.feedback];
+  body.append(status);
+  if (predicted) {
+    if (item.has_image) {
+      const shot = document.createElement('button');
+      shot.type = 'button'; shot.textContent = '查看判断截图';
+      shot.onclick = async () => {
+        try {
+          const response = await request('/api/familiar/image/' + encodeURIComponent(item.name));
+          const url = URL.createObjectURL(await response.blob());
+          const image = document.createElement('img'); image.alt = '程序选中的人物截图'; image.src = url;
+          const viewer = byId('viewer');
+          byId('shotContent').replaceChildren(image);
+          viewer.addEventListener('close', () => URL.revokeObjectURL(url), {once:true});
+          viewer.showModal();
+        } catch (error) { status.textContent = error.message; }
+      };
+      actions.append(shot);
+    }
+    feedbackButtons(item, actions, status);
+  } else if (!item?.anchor) {
+    const scan = document.createElement('button');
+    scan.type = 'button'; scan.textContent = '分析人物';
+    scan.onclick = async () => {
+      scan.disabled = true;
+      try {
+        const result = await (await request('/api/familiar/scan', {name:entry.name})).json();
+        status.textContent = result.started === false ? '后台正在分析，请稍后重试。' : '正在分析人物…';
+      } catch (error) { status.textContent = error.message; }
+      finally { scan.disabled = false; }
+    };
+    actions.append(scan);
+  }
+  if (actions.childElementCount) body.append(actions);
+}
+let familiarRows = [], familiarTimer;
+function renderFamiliar() {
+  const chosen = byId('familiarFilter').value;
+  const rows = familiarRows.filter(item => item.candidate && (chosen === 'all' || chosen === item.feedback));
+  const list = byId('familiarList');
+  if (!rows.length) { list.textContent = '这个状态下暂无录像。'; return; }
+  list.replaceChildren(...rows.map(item => {
+    const [timestamp, channel] = item.name.split('-');
+    const section = document.createElement('section'), title = document.createElement('strong');
+    const actions = document.createElement('div');
+    section.className = 'people-track'; actions.className = 'actions';
+    title.textContent = `${new Date(Number(BigInt(timestamp)/1000000n)).toLocaleString('zh-CN',{hour12:false})} · 第 ${channel[2]} 路 · 程序判断 ${personPredictions[item.prediction]} · ${familiarLabels[item.feedback]}`;
+    section.append(title);
+    if (item.has_image) {
+      const img = document.createElement('img');
+      img.loading = 'lazy';
+      img.alt = '录像画面和候选人物放大图';
+      img.src = familiarImages.get(item.name) || '';
+      if (!familiarImages.has(item.name)) {
+        request('/api/familiar/image/' + encodeURIComponent(item.name)).then(response => response.blob()).then(blob => {
+          if (!familiarDialog.open) return;
+          if (!familiarImages.has(item.name)) familiarImages.set(item.name, URL.createObjectURL(blob));
+          img.src = familiarImages.get(item.name);
+        }).catch(() => img.removeAttribute('src'));
+      }
+      section.append(img);
+    }
+    for (const label of ['yes','m','no','unclear','pending']) {
+      if (label === item.feedback) continue;
+      const button = document.createElement('button'); button.type = 'button';
+      button.textContent = label === 'pending' ? '撤回核验' : familiarLabels[label];
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          await request('/api/familiar/feedback', {name:item.name,label});
+          item.feedback = label;
+          renderFamiliar();
+          await loadFamiliar();
+        } catch (error) { byId('familiarStatus').textContent = error.message; button.disabled = false; }
+      };
+      actions.append(button);
+    }
+    if (item.available) {
+      const play = document.createElement('button'); play.type = 'button'; play.textContent = '回看';
+      play.onclick = () => playRecording({name:item.name, type:'event', channel:channel[2]}, 'recordings', item.at || 0);
+      actions.append(play);
+    }
+    section.append(actions);
+    return section;
+  }));
+}
+const familiarImages = new Map();
+async function loadFamiliar() {
+  clearTimeout(familiarTimer);
+  try {
+    const state = await (await request('/api/familiar')).json();
+    if (!familiarDialog.open) return;
+    const dirty = JSON.stringify(familiarRows) !== JSON.stringify(state.rows);
+    familiarRows = state.rows;
+    if (dirty) renderFamiliar();
+    const count = label => familiarRows.filter(item => item.candidate && item.feedback === label).length;
+    byId('familiarStatus').textContent = `待核验 ${count('pending')} · 小F ${count('yes')} · 小M ${count('m')} · 排除 ${count('no')} · 看不清 ${count('unclear')}` +
+      (state.message ? ' · ' + state.message : '');
+    byId('scanFamiliar').disabled = state.running;
+    if (state.running) familiarTimer = setTimeout(loadFamiliar, 3000);
+  } catch (error) {
+    byId('familiarStatus').textContent = error.message;
+    byId('scanFamiliar').disabled = false;
+  }
+}
+byId('openFamiliar').onclick = () => {
+  byId('familiarFilter').value = 'pending';
+  familiarDialog.showModal();
+  renderFamiliar();
+  loadFamiliar();
+};
+byId('closeFamiliar').onclick = () => familiarDialog.close();
+familiarDialog.onclose = () => {
+  clearTimeout(familiarTimer);
+  for (const url of familiarImages.values()) URL.revokeObjectURL(url);
+  familiarImages.clear();
+};
+byId('familiarFilter').onchange = renderFamiliar;
+byId('scanFamiliar').onclick = async () => {
+  byId('scanFamiliar').disabled = true;
+  try { await request('/api/familiar/scan', {}); await loadFamiliar(); }
+  catch (error) { byId('familiarStatus').textContent = error.message; byId('scanFamiliar').disabled = false; }
+};
 setInterval(()=>{ if(byId('historyViewer').open) loadHistory(); },5000);
 byId('openBackupSettings').onclick = async () => {
   try {

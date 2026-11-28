@@ -31,6 +31,8 @@ import numpy as np
 from PIL import Image, ImageDraw
 from seetong_alerts import MobileAlerts, PushError, TOKEN, load_recipients
 from seetong_event_share import EventShare, EventShareHandler, PlaybackCache, serve_recorded_video
+from seetong_people import EventPeople
+from seetong_familiar import FamiliarReview
 from seetong_recording import (DEFAULT_LIMITS, EVENT_NAME, NAME, SHOT_NAME,
                                Recording, RecordingStorage, recording_duration)
 from seetong_wine import WineCapture, native_capture
@@ -777,6 +779,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({}, 404)
         if self.headers.get("X-Seetong-Session") != self.server.token:
             return self.reply({}, 403)
+        if route.startswith("/api/event/people/"):
+            path = self.event_analysis_path(route)
+            try:
+                if path:
+                    return self.reply(self.server.event_people.result(path))
+            except FileNotFoundError:
+                pass
+            return self.reply({"error": "本地事件录像已清理或不存在"}, 404)
+        if route == "/api/familiar":
+            rows = [dict(row, available=True) for row in self.server.familiar.rows()
+                    if EVENT_NAME.fullmatch(row["name"]) and self.event_analysis_path("/" + row["name"])]
+            return self.reply(dict(rows=rows, **self.server.familiar.state()))
+        if route.startswith("/api/familiar/image/"):
+            path = self.event_analysis_path(route)
+            image = self.server.familiar.image(path.name) if path else None
+            return self.reply(image, mime="image/jpeg") if image else self.reply({}, 404)
         if route.startswith(("/api/event/duration/", "/api/recordings/duration/")):
             path = self.recording_path(route)
             return self.reply({"seconds": recording_duration(path)}) if path else self.reply({}, 404)
@@ -902,6 +920,14 @@ class Handler(BaseHTTPRequestHandler):
                 name = (entry.get('backup') or {}).get('name', '')
                 if name:
                     entry['backup_losses'] = [loss for loss in snapshot['losses'] if name.split('-')[0] in loss['name']]
+        entries = [entry for entry in entries
+                   if entry["name"] or (not entry.get("local_deleted") and not entry.get("backup", {}).get("completed"))]
+        familiar = getattr(getattr(self, "server", None), "familiar", None)
+        if familiar:
+            review = {row["name"]: row for row in familiar.rows()}
+            for entry in entries:
+                if entry["type"] == "event" and entry["name"]:
+                    entry["familiar"] = review.get(entry["name"])
         return sorted(entries, key=lambda entry: entry["time"], reverse=True)
 
     def recording_path(self, route):
@@ -911,6 +937,10 @@ class Handler(BaseHTTPRequestHandler):
         if not match or path.is_symlink() or not path.is_file():
             return None
         return path
+
+    def event_analysis_path(self, route):
+        path = self.recording_path(route)
+        return path if path and EVENT_NAME.fullmatch(path.name) else None
 
     def recording_video(self, route):
         path = self.recording_path(route)
@@ -958,6 +988,27 @@ class Handler(BaseHTTPRequestHandler):
             route = self.path
             if not isinstance(data, dict):
                 raise ValueError("请求无效")
+            if route == "/api/familiar/feedback":
+                name = data.get("name")
+                if not isinstance(name, str) or not EVENT_NAME.fullmatch(name) or not self.event_analysis_path("/" + name):
+                    raise ValueError("本地事件录像已清理或不存在")
+                self.server.familiar.feedback(name, data.get("label"))
+                return self.reply({"ok": True})
+            if route == "/api/familiar/scan":
+                name = data.get("name")
+                if name is not None and (not isinstance(name, str) or not EVENT_NAME.fullmatch(name)
+                                         or not self.event_analysis_path("/" + name)):
+                    raise ValueError("本地事件录像已清理或不存在")
+                return self.reply({"started": self.server.familiar.start(name)})
+            if route.startswith("/api/event/people/"):
+                path = self.event_analysis_path(route)
+                if path:
+                    try:
+                        result = self.server.event_people.start(path)
+                        return self.reply(result)
+                    except FileNotFoundError:
+                        pass
+                return self.reply({"error": "本地事件录像已清理或不存在"}, 404)
             monitor = self.channel_monitor(data.get("channel") if manager else None)
             if route == "/api/alerts/test":
                 link = None
@@ -1160,6 +1211,10 @@ def main():
         server.token = secrets.token_hex(32)
         server.channels = channels
         server.monitor = channels.primary
+        def offline_detector():
+            return PersonDetector("nano" if MODELS["nano"].is_file() else "original")
+        server.event_people = EventPeople(offline_detector)
+        server.familiar = FamiliarReview(DATA, RECORDINGS, offline_detector)
         from seetong_cloud_auth import CloudLogin
         server.cloud_login = CloudLogin(DATA)
         url = "http://" + server.host

@@ -141,7 +141,7 @@ WantedBy=default.target
 
 ### 阿里云盘事件备份
 
-Linux 可通过第三方开源客户端 [aliyunpan](https://github.com/tickstep/aliyunpan) 上传已结束的人员事件。后台扫描 `recordings/*-event.ts`，将视频封装为 MP4，和关联截图一起按 `/Seetong监控/日期/通道/事件编号` 上传。连续录像和正在录制的 `.part` 文件不进入队列。
+Linux 可通过第三方开源客户端 [aliyunpan](https://github.com/tickstep/aliyunpan) 上传已结束的人员事件。后台扫描 `recordings/*-event.ts`，将视频封装为 MP4，和关联截图一起按 `/Seetong监控/日期/通道/年月日_时分秒` 上传。新备份按北京时间命名，例如目录 `2026-11-28_20-41-00`、视频 `2026-11-28_20-41-00_ch2.mp4`。截图使用实际抓拍时间并附微秒区分同秒图片。已分配网盘路径的旧事件沿用原名称。连续录像和正在录制的 `.part` 文件不进入队列。
 
 将客户端解压到 `/opt/seetong-monitor/tools/aliyunpan/`，确保下面的可执行文件路径存在。用监控服务用户完成网页登录授权。
 
