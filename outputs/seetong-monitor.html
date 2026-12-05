@@ -300,7 +300,7 @@ dialog .toolbar { padding: 0 0 12px; }
   <div id="peopleResults"></div>
 </dialog>
 <dialog id="familiarViewer" class="history-dialog" aria-labelledby="familiarTitle">
-  <div class="toolbar"><h2 id="familiarTitle">疑似小F · 核验</h2><button id="closeFamiliar" type="button">关闭</button></div>
+  <div class="toolbar"><h2 id="familiarTitle">人物候选核验</h2><button id="closeFamiliar" type="button">关闭</button></div>
   <div class="actions">
     <label>核验状态 <select id="familiarFilter"><option value="pending">待核验</option><option value="all">全部候选</option><option value="yes">是小F</option><option value="m">是小M</option><option value="no">不是小F</option><option value="unclear">看不清</option></select></label>
     <button id="scanFamiliar" type="button">筛查未处理录像</button>
@@ -1121,7 +1121,8 @@ function showFamiliarJudgment(entry, body) {
   if (predicted) {
     if (item.has_image) {
       const shot = document.createElement('button');
-      shot.type = 'button'; shot.textContent = '查看判断截图';
+      shot.type = 'button';
+      shot.textContent = item.feedback === 'pending' ? '查看判断截图' : '查看已核验截图';
       shot.onclick = async () => {
         try {
           const response = await request('/api/familiar/image/' + encodeURIComponent(item.name));
@@ -1136,13 +1137,15 @@ function showFamiliarJudgment(entry, body) {
       actions.append(shot);
     }
     feedbackButtons(item, actions, status);
-  } else if (!item?.anchor) {
+  }
+  if (!item?.anchor) {
     const scan = document.createElement('button');
-    scan.type = 'button'; scan.textContent = '分析人物';
+    scan.type = 'button';
+    scan.textContent = predicted ? '按最新反馈重新判断' : '分析人物';
     scan.onclick = async () => {
       scan.disabled = true;
       try {
-        const result = await (await request('/api/familiar/scan', {name:entry.name})).json();
+        const result = await (await request('/api/familiar/scan', {name:entry.name, recheck:Boolean(predicted)})).json();
         status.textContent = result.started === false ? '后台正在分析，请稍后重试。' : '正在分析人物…';
       } catch (error) { status.textContent = error.message; }
       finally { scan.disabled = false; }
@@ -1152,9 +1155,10 @@ function showFamiliarJudgment(entry, body) {
   if (actions.childElementCount) body.append(actions);
 }
 let familiarRows = [], familiarTimer;
+const showFamiliarRow = item => !item.anchor && (item.candidate || item.feedback !== 'pending');
 function renderFamiliar() {
   const chosen = byId('familiarFilter').value;
-  const rows = familiarRows.filter(item => item.candidate && (chosen === 'all' || chosen === item.feedback));
+  const rows = familiarRows.filter(item => showFamiliarRow(item) && (chosen === 'all' || chosen === item.feedback));
   const list = byId('familiarList');
   if (!rows.length) { list.textContent = '这个状态下暂无录像。'; return; }
   list.replaceChildren(...rows.map(item => {
@@ -1211,7 +1215,7 @@ async function loadFamiliar() {
     const dirty = JSON.stringify(familiarRows) !== JSON.stringify(state.rows);
     familiarRows = state.rows;
     if (dirty) renderFamiliar();
-    const count = label => familiarRows.filter(item => item.candidate && item.feedback === label).length;
+    const count = label => familiarRows.filter(item => showFamiliarRow(item) && item.feedback === label).length;
     byId('familiarStatus').textContent = `待核验 ${count('pending')} · 小F ${count('yes')} · 小M ${count('m')} · 排除 ${count('no')} · 看不清 ${count('unclear')}` +
       (state.message ? ' · ' + state.message : '');
     byId('scanFamiliar').disabled = state.running;

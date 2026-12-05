@@ -996,10 +996,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply({"ok": True})
             if route == "/api/familiar/scan":
                 name = data.get("name")
+                recheck = data.get("recheck", False)
+                if not isinstance(recheck, bool) or (recheck and name is None):
+                    raise ValueError("请选择要重新判断的录像")
                 if name is not None and (not isinstance(name, str) or not EVENT_NAME.fullmatch(name)
                                          or not self.event_analysis_path("/" + name)):
                     raise ValueError("本地事件录像已清理或不存在")
-                return self.reply({"started": self.server.familiar.start(name)})
+                return self.reply({"started": self.server.familiar.start(name, recheck)})
             if route.startswith("/api/event/people/"):
                 path = self.event_analysis_path(route)
                 if path:

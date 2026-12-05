@@ -5,7 +5,6 @@ import sqlite3
 import subprocess
 import threading
 from contextlib import closing
-from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -118,10 +117,11 @@ class FamiliarReview:
             if not count:
                 raise ValueError("该候选已不存在或是固定对照样本")
 
-    def examples(self):
+    def examples(self, exclude=None):
         groups = {"yes": [], "m": [], "no": []}
         with closing(self.connect()) as db:
-            for row in db.execute("SELECT name,vector,feedback FROM clips WHERE vector IS NOT NULL AND feedback IN ('yes','m','no')"):
+            for row in db.execute("SELECT name,vector,feedback FROM clips WHERE vector IS NOT NULL "
+                                  "AND feedback IN ('yes','m','no') AND name IS NOT ?", (exclude,)):
                 channel = EVENT_NAME.fullmatch(row["name"])[2]
                 groups[row["feedback"]].append((channel, np.asarray(json.loads(row["vector"]))))
         return groups
@@ -150,44 +150,50 @@ class FamiliarReview:
         return max(f_score, m_score), "unknown"
 
     def save(self, name, vector=None, image=None, at=None, candidate=False, feedback="pending", anchor=False,
-             prediction=None):
+             prediction=None, recheck=False):
         with closing(self.connect()) as db, db:
             db.execute("""INSERT INTO clips(name,vector,image,at,candidate,feedback,anchor,prediction)
                           VALUES (?,?,?,?,?,?,?,?)
-                          ON CONFLICT(name) DO UPDATE SET vector=excluded.vector,image=excluded.image,
-                            at=excluded.at,candidate=excluded.candidate,prediction=excluded.prediction
-                          WHERE clips.prediction IS NULL AND NOT clips.anchor""",
+                          ON CONFLICT(name) DO UPDATE SET
+                            vector=CASE WHEN clips.feedback='pending' THEN excluded.vector ELSE clips.vector END,
+                            image=CASE WHEN clips.feedback='pending' THEN excluded.image ELSE clips.image END,
+                            at=CASE WHEN clips.feedback='pending' THEN excluded.at ELSE clips.at END,
+                            candidate=excluded.candidate,prediction=excluded.prediction
+                          WHERE NOT clips.anchor AND (clips.prediction IS NULL OR ?)""",
                        (name, json.dumps(vector.tolist()) if vector is not None else None,
-                        image, at, int(candidate), feedback, int(anchor), prediction or ("f" if candidate else None)))
+                        image, at, int(candidate), feedback, int(anchor),
+                        prediction or ("f" if candidate else None), recheck))
 
     def state(self):
         with self.lock:
             return {"running": self.running, "message": self.progress}
 
-    def start(self, name=None):
+    def start(self, name=None, recheck=False):
         with self.lock:
             if self.running:
                 return False
             self.running = True
             self.progress = "正在准备筛查"
-            threading.Thread(target=self.scan, args=(name,), daemon=True, name="familiar-review").start()
+            threading.Thread(target=self.scan, args=(name, recheck), daemon=True, name="familiar-review").start()
             return True
 
-    def scan(self, name=None):
+    def scan(self, name=None, recheck=False):
         message = "筛查未完成，请检查录像及人体检测模型"
         try:
             with closing(self.connect()) as db:
-                visited = {row[0] for row in db.execute("SELECT name FROM clips WHERE prediction IS NOT NULL OR anchor")}
+                visited = {row[0] for row in db.execute(
+                    "SELECT name FROM clips WHERE anchor OR (prediction IS NOT NULL AND NOT ?)", (recheck,))}
             inputs = [path for path in self.recordings.glob("*-event.ts")
-                      if EVENT_NAME.fullmatch(path.name) and not path.is_symlink() and path.name not in visited]
-            batch = [path for path in inputs if path.name == name] if name else sorted(inputs, reverse=True)[:40]
+                      if EVENT_NAME.fullmatch(path.name) and not path.is_symlink() and path.name not in visited
+                      and (name is None or path.name == name)]
+            batch = sorted(inputs, reverse=True)[:40]
             failures = added = 0
             if batch:
                 detector = self.make_detector()
             for index, path in enumerate(batch, 1):
                 with self.lock:
                     self.progress = f"已检查 {index-1}/{len(batch)} 段"
-                groups = self.examples()
+                groups = self.examples(exclude=path.name)
                 channel = EVENT_NAME.fullmatch(path.name)[2]
                 best = None
                 try:
@@ -202,10 +208,10 @@ class FamiliarReview:
                 if best:
                     _, prediction, vector, scene, bounds, at = best
                     self.save(path.name, vector, preview(scene, bounds), at, prediction != "unknown",
-                              prediction=prediction)
+                              prediction=prediction, recheck=recheck)
                     added += prediction != "unknown"
                 else:
-                    self.save(path.name, prediction="unknown")
+                    self.save(path.name, prediction="unknown", recheck=recheck)
             remaining = len(inputs) - len(batch) + failures
             message = f"本轮检查 {len(batch)-failures} 段，新增 {added} 个候选"
             if remaining:
